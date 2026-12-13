@@ -60,12 +60,19 @@ different names run in parallel.
   read [--max=N]             main text of an article/page (headings, paragraphs, lists, tables)
   snap [--diff] [--viewport] [--main] [--max=N]   --main: skip site header/nav/footer/sidebars
                              text snapshot; interactive elements as [id kind "label"]; --diff: only changes since last snap
+       snap/read/text/html/notes take --grep=<regex> (matching lines) and --lines=40-80 (a range): no pipes needed
   text [--max=N]             plain innerText of the page
+  html [css selector]        compact HTML of an element (default body): no scripts/styles/svg, few attributes
+  notes [domain] | notes --list   saved notes and recipes for a site (open prints them once per tab)
   links [regex]              visible links: [id] text → url
-  click <id> [--double|--right|--newtab|--real]
-                             default: page-level click events (window keeps out of your way);
-                             --real: real mouse press (Chrome grabs focus, browse gives it back) for sites that need it;
-                             target=_blank opens in the same tab unless --newtab
+  click <id> [<id>…] | click --text=<visible text>   [--double|--right|--newtab|--real|--no-retry]
+                             default: page-level click events (window keeps out of your way); when the page does not
+                             change at all, browse presses once more with the real mouse (--real does that right away;
+                             Chrome grabs focus, browse gives it back). target=_blank opens in the same tab unless --newtab
+  check|uncheck <id|text>…   tick/untick checkboxes, radios, switches (native, ARIA or custom); reports the state
+  pick <id|label> <option>   choose in any dropdown: native select, custom list, autocomplete/combobox (types, then
+                             clicks the option that shows up)
+  fill <id|label>=<value>…   fill a form in one call: text/date fields, selects, checkboxes (=yes/no), custom dropdowns
   hover <id>
   type <id> <text> [--append] [--enter] [--real]
   key <Key|Ctrl+X>...        Enter Tab Escape Backspace ArrowDown … or a char
@@ -74,7 +81,8 @@ different names run in parallel.
   scroll [down|up|top|bottom|<px>] [--at=<id>]
   drag <id> <dx> [dy] | drag <id> --to=<id> | --to-text=<text>   sliders, drag-and-drop [--real]
   wait <text> | --idle | --gone=<text> | <ms>   [--max=ms]
-                             text appears (15 s) / network + page quiet (60 s; slow searches) / text disappears (30 s) / sleep
+                             text appears (15 s) / network + page quiet (30 s) / text disappears (30 s) / sleep;
+                             only text a user can see counts. Timeouts and notes go to stderr (visible with >/dev/null)
   eval <js|-> [--in=<id>]    run JS in the page (or in the frame holding element id); 'return' for statements
   net [regex] [--all] [--n=50]   network responses recorded for this tab: #n status type mime size url
   body <#n> [--out=file] [--max=N]   response body of a recorded request
@@ -97,7 +105,7 @@ different names run in parallel.
   show | hide                show this tab to the user (captcha, login: raises the window, takes focus) / give the focus back
   workspace [off|auto|N]     where browse's window lives: off = current workspace (default), auto = a spare one, N = workspace N
   tabs [--all] | use <targetId> | back-tab | close [--all]
-click/type/key/select print what appeared on the page (up to 15 lines; "no visible change" if nothing did).
+click/type/key/select/check/pick/fill print what appeared on the page (up to 15 lines; "no visible change" if nothing did).
 Action commands (click type key select scroll open back …) accept --diff: the full snapshot diff after the action.
 Global: --accept-dialogs (accept confirm/prompt dialogs instead of dismissing)`;
 
@@ -169,6 +177,7 @@ async function clientMain(argv) {
     }
     if (res.restart) { await sleep(400); continue; }   // daemon runs older code: it exits, next loop respawns
     if (res.out) process.stdout.write(res.out.endsWith('\n') ? res.out : res.out + '\n');
+    if (res.err) process.stderr.write(res.err.endsWith('\n') ? res.err : res.err + '\n');   // notes and errors survive >/dev/null
     return res.code;
   }
   console.error('browse: could not reach the daemon'); return 1;
@@ -390,12 +399,21 @@ function newTab(name) {
 
 const S = (target, method, params) => cdp.send(method, params || {}, target.sessionId);
 
+const LISTEN_JS = `(() => { const K = Symbol.for('browse.listeners'); if (window[K]) return;
+  const S = new WeakSet(); Object.defineProperty(window, K, { value: S });
+  const T = new Set(['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart']);
+  const P = EventTarget.prototype;
+  P.addEventListener = new Proxy(P.addEventListener, { apply(f, self, args) {
+    try { if (self && self.nodeType === 1 && T.has(args[0])) S.add(self); } catch (e) {}
+    return Reflect.apply(f, self, args); } });
+})();`;
 async function attach(tab, targetId) {
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   if (tab.sessionId) { bySession.delete(tab.sessionId); cdp.send('Target.detachFromTarget', { sessionId: tab.sessionId }).catch(() => {}); }
   Object.assign(tab, { targetId, sessionId, frames: new Map(), loading: false, domOn: false, lastSnap: null, popups: [] });
   bySession.set(sessionId, tab);
   await S(tab, 'Page.enable');
+  await S(tab, 'Page.addScriptToEvaluateOnNewDocument', { source: LISTEN_JS }).catch(() => {});
   await S(tab, 'Network.enable', { maxTotalBufferSize: 50e6, maxResourceBufferSize: 10e6 }).catch(() => {});
   await S(tab, 'Log.enable').catch(() => {});
   await S(tab, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
@@ -588,7 +606,7 @@ async function act(tab, ctx, fn, settleOpts) {
   let r;
   try { r = await fn(); } finally { setTimeout(() => { if (tab.focusOwner === win) tab.focusOwner = null; }, 3000); }
   const st = await settle(tab, settleOpts);
-  if (st.pending) ctx.log(`note: the page is still loading (${st.pending} requests in flight): browse wait --idle waits until it settles`);
+  if (st.pending) ctx.warn(`note: the page is still loading (${st.pending} requests in flight): browse wait --idle waits until it settles`);
   const pops = tab.popups.slice(p0);
   if (pops.length) {
     const tid = pops[pops.length - 1];
@@ -678,6 +696,18 @@ async function snapAll(tab, viewport, main) {
   return { ...r, lines };
 }
 
+// --grep=<regex> keeps matching lines, --lines=40-80 a range (1-based): instead of piping into grep/sed/head
+function filterLines(lines, flags) {
+  let out = lines;
+  if (flags.grep && flags.grep !== true) { const re = new RegExp(flags.grep, 'i'); out = out.filter((l) => re.test(l)); }
+  if (flags.lines && flags.lines !== true) {
+    const m = /^(\d*)(?:-(\d*))?$/.exec(String(flags.lines));
+    if (!m) throw new Error('--lines=<from>-<to>, e.g. --lines=40-80');
+    const a = +(m[1] || 1), b = m[2] === undefined ? a : m[2] === '' ? out.length : +m[2];
+    out = out.slice(a - 1, b);
+  }
+  return out;
+}
 function diffLines(a, b) {
   // compare without element ids: re-rendered but identical elements get new ids and are not real changes
   const key = (l) => l.replace(/\[\d+ /g, '[');
@@ -688,7 +718,7 @@ function diffLines(a, b) {
   return { added, removed };
 }
 
-async function snapCmd(tab, ctx, { viewport = false, main = false, diff = false, max = 20000 } = {}) {
+async function snapCmd(tab, ctx, { viewport = false, main = false, diff = false, max = 20000, flags = {} } = {}) {
   const r = await snapAll(tab, viewport, main);
   const mode = (viewport ? 'vp' : 'full') + (main ? '-main' : '');
   const head = `# ${r.title || '(no title)'}\n${short(r.url)}\nscroll y=${r.y} of ${r.h}, viewport ${r.vh}` +
@@ -707,8 +737,10 @@ async function snapCmd(tab, ctx, { viewport = false, main = false, diff = false,
     ctx.log(head + '\n' + body);
     return;
   }
-  let body = r.lines.join('\n');
-  if (body.length > max) body = body.slice(0, max) + `\n… truncated, ${body.length - max} chars more (grep it, --viewport, or --max=N)`;
+  const kept = filterLines(r.lines, flags);
+  let body = kept.join('\n');
+  if (kept.length !== r.lines.length) body = `(${kept.length} of ${r.lines.length} lines)\n` + body;
+  if (body.length > max) body = body.slice(0, max) + `\n… truncated, ${body.length - max} chars more (--grep=<regex>, --lines=a-b, --viewport, or --max=N)`;
   ctx.log(head + (diff ? '\n(no earlier snapshot of this page: full snapshot)' : '') + '\n---\n' + body);
 }
 
@@ -755,11 +787,11 @@ async function clickId(tab, ctx, id, opts = {}) {
   if (!opts.newtab && opts.button !== 'right') await B(tgt, `__browse.unblank(${sid})`).catch(() => {});
   if (!opts.real && opts.button !== 'right') {
     // default: page-level click events, the Chrome window is not activated
-    if (p.covered) ctx.log(`warning: [${id}] is covered by ${p.covered} — a real user would hit that; the click goes to [${id}] anyway`);
+    if (p.covered) ctx.warn(`warning: [${id}] is covered by ${p.covered} — a real user would hit that; the click goes to [${id}] anyway`);
     await B(tgt, `__browse.synthClick(${sid}, ${opts.count === 2})`);
     return p;
   }
-  if (p.covered) ctx.log(`warning: [${id}] is covered by ${p.covered}; clicking at its point anyway`);
+  if (p.covered) ctx.warn(`warning: [${id}] is covered by ${p.covered}; clicking at its point anyway`);
   for (let attempt = 0; attempt < 2; attempt++) {
     await B(tgt, `__browse.armClick(${sid})`);
     if (tgt === tab && !p.covered) for (let k = 0; k < 4 && !(await B(tab, `__browse.hit(${sid}, ${p.x}, ${p.y})`)); k++) {
@@ -777,9 +809,82 @@ async function clickId(tab, ctx, id, opts = {}) {
   }
   if (!p.covered) {
     await B(tgt, `__browse.get(${sid}).click()`).catch(() => {});
-    ctx.log(`note: mouse click on [${id}] did not reach it; used element.click()`);
-  } else ctx.log(`warning: click did not reach [${id}] (covered by ${p.covered}); close the overlay first`);
+    ctx.warn(`note: mouse click on [${id}] did not reach it; used element.click()`);
+  } else ctx.warn(`warning: click did not reach [${id}] (covered by ${p.covered}); close the overlay first`);
   return p;
+}
+
+// click; if the page did not change at all (no DOM mutation, same URL) and the element is not a native input or
+// link, the site ignored page-level events (some widgets accept only real input): press it once with the real mouse
+async function clickSmart(tab, ctx, id, opts = {}) {
+  const sidv = JSON.stringify(String(id));
+  const retry = !opts.real && opts.button !== 'right' && opts.count !== 2 && !opts.noRetry;
+  const tgt = resolve(tab, id);
+  let u0 = null;
+  if (retry) { try { await B(tgt, '__browse.watch()'); u0 = await ev(tab, 'location.href'); } catch {} }
+  let p;
+  await act(tab, ctx, async () => { p = await clickId(tab, ctx, id, opts); });
+  if (!u0 || ctx.out.some((l) => l.startsWith('opened a new tab'))) return p;
+  let n, u1, kind;
+  try { n = await B(tgt, '__browse.unwatch()'); u1 = await ev(tab, 'location.href'); kind = await B(tgt, `__browse.kind(${sidv})`); } catch { return p; }
+  if (n || u1 !== u0 || kind || tab.loading) return p;
+  ctx.warn(`note: [${id}] did not react to page-level click events; clicked it again with a real mouse press (as --real)`);
+  await act(tab, ctx, async () => { p = await clickId(tab, ctx, id, { ...opts, real: true }); });
+  return p;
+}
+
+// an element id from an id or a visible text / field label
+async function textId(tab, ctx, text, o = {}) {
+  if (/^\d+$/.test(String(text))) return String(text);
+  const f = await B(tab, `__browse.findText(${JSON.stringify(String(text))}, ${JSON.stringify(o)})`);
+  if (!f) throw new Error(`no visible element shows "${text}" (snap shows what is there)`);
+  if (f.same > 1) ctx.warn(`note: ${f.same} elements show "${text}"; used the first: [${f.id}] ${f.desc}`);
+  return f.id;
+}
+async function fieldId(tab, key) {
+  if (/^\d+$/.test(String(key))) return String(key);
+  const f = await B(tab, `__browse.findField(${JSON.stringify(String(key))})`);
+  if (!f) throw new Error(`no field labelled "${key}" (snap shows the fields; use the id)`);
+  return f.id;
+}
+
+async function typeInto(tab, ctx, id, text, flags = {}, quiet = false) {
+  const sidv = JSON.stringify(String(id));
+  const tgt = resolve(tab, id);
+  const nat = await B(tgt, `__browse.setNative(${sidv}, ${JSON.stringify(text)})`);
+  if (nat !== null) { await settle(tab, { quietMax: 1000 }); await remember(tab, id); ctx.log(`set [${id}] → ${nat}` + (/input:(date|time|datetime|month|week)/.test(nat) ? '  (date/time inputs take ISO: 2026-12-31, 18:30)' : '')); return; }
+  await clickId(tab, ctx, id, { real: !!flags.real });
+  await sleep(150);
+  const pt = await B(tgt, `__browse.prepType(${sidv}, ${!!flags.append})`);
+  if (pt && pt.moved) ctx.log(`note: clicking [${id}] moved the focus to ${pt.moved.id ? '[' + pt.moved.id + '] ' : 'another field: '}${pt.moved.desc}; typed there`);
+  if (text) await S(tab, 'Input.insertText', { text });
+  else if (!flags.append) await press(tab, 'Delete');
+  if (flags.enter) await act(tab, ctx, () => press(tab, 'Enter'));
+  else await settle(tab, { quietMax: 1500 });
+  await remember(tab, id);
+  if (pt && pt.moved && pt.moved.id) await remember(tab, pt.moved.id);
+  ctx.log(`typed into [${id}] → ${await descOf(tab, id)}` + (pt && pt.moved ? `; focused field → ${(await B(tgt, '__browse.activeDesc()').catch(() => null))?.desc || '?'}` : '') + (quiet ? '' : '\n' + (await where(tab))));
+}
+
+// open a dropdown / autocomplete (click it, or type into it) and click the option showing `want`
+async function pickInto(tab, ctx, id, want) {
+  const sidv = JSON.stringify(String(id)), tgt = resolve(tab, id);
+  const kind = await B(tgt, `__browse.kind(${sidv})`);
+  if (kind === 'select') { ctx.log(`[${id}] → ` + (await B(tgt, `__browse.select(${sidv}, ${JSON.stringify(want)})`))); await settle(tab, { quietMax: 1500 }); await remember(tab, id); return; }
+  const skip = await B(tab, `__browse.matchIds(${JSON.stringify(want)})`).catch(() => []);
+  if (kind === 'text') await typeInto(tab, ctx, id, want, {}, true);
+  else await clickSmart(tab, ctx, id);
+  let f = null;
+  for (const t0 = Date.now(); Date.now() - t0 < 5000;) {
+    f = await B(tab, `__browse.findText(${JSON.stringify(want)}, ${JSON.stringify({ skip, options: true })})`).catch(() => null);
+    if (f && f.id !== String(id)) break;
+    f = null; await sleep(250);
+  }
+  if (!f) throw new Error(`no option "${want}" showed up after opening [${id}] — browse snap --diff shows what opened`);
+  if (f.rank > 0) ctx.warn(`note: no option is exactly "${want}"; picked [${f.id}] ${f.desc}`);
+  await clickSmart(tab, ctx, f.id);
+  await remember(tab, id);
+  ctx.log(`picked [${f.id}] ${f.desc} → [${id}] now: ${await descOf(tab, id)}`);
 }
 
 const KEYS = { Enter: [13, '\r'], Tab: [9], Escape: [27], Backspace: [8], Delete: [46], ArrowDown: [40], ArrowUp: [38],
@@ -850,7 +955,19 @@ async function siteNotes(tab, ctx) {
   const parts = host.split('.'), files = [];
   for (let i = 0; i < parts.length - 1; i++) { const f = path.join(SITES_DIR, parts.slice(i).join('.') + '.md'); if (fs.existsSync(f)) { files.push(f); break; } }
   try { if (await ev(tab, '!!(window.Shopify || document.querySelector("meta[name=shopify-checkout-api-token], link[href*=\'cdn.shopify.com\']"))')) files.push(path.join(SITES_DIR, '_shopify.md')); } catch {}
-  for (const f of files) if (fs.existsSync(f) && !tab.noted.has(f)) { tab.noted.add(f); ctx.log('site notes: ' + f + ' (read them first)'); }
+  for (const f of files) if (fs.existsSync(f) && !tab.noted.has(f)) { tab.noted.add(f); ctx.log(notesText(f)); }
+}
+// site notes inline (short files whole), plus the functions of a sites/<domain>.sh recipe file
+function notesText(f) {
+  let t = fs.readFileSync(f, 'utf8').trim();
+  if (t.length > 4000) t = t.slice(0, 4000) + `\n… (${t.length - 4000} chars more: browse notes ${path.basename(f, '.md')} --lines=…)`;
+  let out = `--- site notes ${f}\n${t}`;
+  const sh = f.replace(/\.md$/, '.sh');
+  if (fs.existsSync(sh)) {
+    const fns = [...fs.readFileSync(sh, 'utf8').matchAll(/^([A-Za-z_][\w-]*)\s*\(\)/gm)].map((m) => m[1]);
+    out += `\n--- recipes ${sh}: ${fns.join(', ')} (source it and call them)`;
+  }
+  return out + '\n---';
 }
 
 // ---------- batch fetching (generic) and Amazon ----------
@@ -1113,6 +1230,18 @@ async function run(req, ctx) {
       ctx.log(`workspace mode: ${wsMode()}`);
       return;
     }
+    case 'notes': {
+      if (flags.list) { ctx.log(fs.readdirSync(SITES_DIR).sort().join('\n')); return; }
+      let host = pos[0];
+      if (!host) { const t = await getTab(name); host = new URL(await ev(t, 'location.href')).hostname; }
+      host = host.replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '');
+      const parts = host.split('.');
+      for (let i = 0; i < parts.length - 1; i++) {
+        const f = path.join(SITES_DIR, parts.slice(i).join('.') + '.md');
+        if (fs.existsSync(f)) { ctx.log(filterLines(notesText(f).split('\n'), flags).join('\n')); return; }
+      }
+      ctx.log(`no notes for ${host} (browse notes --list)`); return;
+    }
     case 'downloads': {
       const ds = [...downloads.values()].slice(-20);
       ctx.log(ds.length ? ds.map((d) => `${d.state.padEnd(10)} ${fmtSize(d.received)}  ${d.path || d.name}  ← ${short(d.url, 80)}`).join('\n') : '(no downloads since the daemon started)');
@@ -1142,7 +1271,7 @@ async function run(req, ctx) {
   return job;
 }
 
-const AUTO_DIFF = new Set(['click', 'type', 'key', 'select']);
+const AUTO_DIFF = new Set(['click', 'type', 'key', 'select', 'check', 'uncheck', 'pick', 'fill']);
 const samePage = (u, v) => { try { const x = new URL(u), y = new URL(v); return x.origin === y.origin && x.pathname === y.pathname; } catch { return u === v; } };
 
 async function runTab(tab, cmd, flags, pos, ctx, req) {
@@ -1187,32 +1316,79 @@ async function runTab(tab, cmd, flags, pos, ctx, req) {
       case 'read': {
         const r = await B(tab, '__browse.read()');
         if (r.pdf) { ctx.log(`PDF document: browse download ${r.url} — then read the file with the Read tool`); break; }
-        let t = r.text; if (t.length > max) t = t.slice(0, max) + `\n… truncated, ${t.length - max} chars more`;
+        let t = filterLines(r.text.split('\n'), flags).join('\n'); if (t.length > max) t = t.slice(0, max) + `\n… truncated, ${t.length - max} chars more`;
         ctx.log(`# ${r.title}\n${short(r.url)}\n---\n${t}`);
         break;
       }
-      case 'snap': await snapCmd(tab, ctx, { viewport: !!flags.viewport, main: !!flags.main, diff: !!flags.diff, max }); break;
+      case 'snap': await snapCmd(tab, ctx, { viewport: !!flags.viewport, main: !!flags.main, diff: !!flags.diff, max, flags }); break;
       case 'amazon': await amazonCmd(tab, ctx, flags, pos); break;
       case 'batch': await batchCmd(tab, ctx, flags, pos, req); break;
       case 'text': {
-        let t = await ev(tab, 'document.body ? document.body.innerText : ""');
+        let t = filterLines((await ev(tab, 'document.body ? document.body.innerText : ""')).split('\n'), flags).join('\n');
         if (t.length > max) t = t.slice(0, max) + `\n… truncated, ${t.length - max} chars more`;
         ctx.log(t); break;
       }
       case 'links': ctx.log((await B(tab, `__browse.links(${JSON.stringify(pos[0] || '')})`)).join('\n') || '(none)'); break;
       case 'url': ctx.log(await ev(tab, 'location.href')); break;
       case 'click': {
-        const id = need(pos[0], 'click <id>');
-        let p;
-        await act(tab, ctx, async () => {
-          p = await clickId(tab, ctx, id, { button: flags.right ? 'right' : 'left', count: flags.double ? 2 : 1, newtab: !!flags.newtab, real: !!flags.real });
-        });
-        if (!ctx.out.some((l) => l.startsWith('opened a new tab'))) {
+        const ids = flags.text ? [await textId(tab, ctx, flags.text)] : pos;
+        need(ids[0], 'click <id> [<id>…] | click --text=<visible text>');
+        const opts = { button: flags.right ? 'right' : 'left', count: flags.double ? 2 : 1, newtab: !!flags.newtab, real: !!flags.real, noRetry: !!flags['no-retry'] };
+        for (const id of ids) {
+          const p = await clickSmart(tab, ctx, id, opts);
+          if (ctx.out.some((l) => l.startsWith('opened a new tab'))) break;
           await remember(tab, id);
           ctx.log(`clicked [${id}] ${p.desc} → now: ${await descOf(tab, id)}`);
         }
         ctx.log(await where(tab));
         break;
+      }
+      case 'check': case 'uncheck': {
+        need(pos[0], `${cmd} <id|visible text>…`);
+        const want = cmd === 'check';
+        for (const x of pos) {
+          const id = await textId(tab, ctx, x);
+          const st = () => B(resolve(tab, id), `__browse.state(${sid(id)})`).catch(() => null);
+          const s0 = await st();
+          if (s0 === want) { ctx.log(`[${id}] already ${want ? '✓' : '☐'} ${await descOf(tab, id)}`); continue; }
+          if (s0 === null && !want) throw new Error(`cannot tell whether [${id}] is checked: browse snap / shot, then click it`);
+          await clickSmart(tab, ctx, id);
+          const s1 = await st();
+          ctx.log(`[${id}] ${s1 === true ? '✓' : s1 === false ? '☐' : 'clicked (its checked state is not visible to browse)'} ${await descOf(tab, id)}`);
+          if (s1 !== null && s1 !== want) ctx.warn(`warning: [${id}] is still ${s1 ? '✓' : '☐'} after the click`);
+        }
+        await remember(tab, pos[0]);
+        break;
+      }
+      case 'pick': {
+        const ctl = need(pos[0], 'pick <id|field label> <option text>'); const want = need(pos.slice(1).join(' '), 'pick <id|field label> <option text>');
+        await pickInto(tab, ctx, await fieldId(tab, ctl), want);
+        ctx.log(await where(tab));
+        break;
+      }
+      case 'fill': {
+        need(pos[0], 'fill <id|label>=<value> …');
+        for (const pair of pos) {
+          const i = pair.indexOf('=');
+          if (i <= 0) throw new Error(`fill: "${pair}" is not <id|label>=<value>`);
+          const key = pair.slice(0, i), val = pair.slice(i + 1);
+          const id = await fieldId(tab, key), tgt = resolve(tab, id);
+          const kind = await B(tgt, `__browse.kind(${sid(id)})`);
+          if (kind === 'toggle') {
+            const want = !/^(0|false|no|off|☐|unchecked)$/i.test(val);
+            if ((await B(tgt, `__browse.state(${sid(id)})`)) !== want) await clickSmart(tab, ctx, id);
+            await remember(tab, id); ctx.log(`[${id}] → ${await descOf(tab, id)}`);
+          } else if (kind === 'text' || (kind === 'native' && !(await B(tgt, `__browse.get(${sid(id)}).tagName === 'A'`)))) await typeInto(tab, ctx, id, val, {}, true);
+          else await pickInto(tab, ctx, id, val);   // select, custom dropdown, combobox
+        }
+        ctx.log(await where(tab));
+        break;
+      }
+      case 'html': {
+        let h = await B(tab, `__browse.html(${JSON.stringify(pos[0] || '')})`);
+        h = filterLines(h.split('\n'), flags).join('\n');
+        if (h.length > max) h = h.slice(0, max) + `\n… truncated, ${h.length - max} chars more (a narrower selector, --grep, --lines or --max=N)`;
+        ctx.log(h); break;
       }
       case 'drag': {
         const id = need(pos[0], 'drag <id> <dx> [dy] | drag <id> --to=<id> | drag <id> --to-text=<text>');
@@ -1267,21 +1443,8 @@ async function runTab(tab, cmd, flags, pos, ctx, req) {
         await settle(tab, { quietMax: 1500 }); ctx.log(`hovered [${id}] ${p.desc}`); break;
       }
       case 'type': {
-        const id = need(pos[0], 'type <id> <text>'); const text = pos.slice(1).join(' ');
-        const tgt = resolve(tab, id);
-        const nat = await B(tgt, `__browse.setNative(${sid(id)}, ${JSON.stringify(text)})`);
-        if (nat !== null) { await settle(tab, { quietMax: 1000 }); await remember(tab, id); ctx.log(`set [${id}] → ${nat}` + (/input:(date|time|datetime|month|week)/.test(nat) ? '  (date/time inputs take ISO: 2026-12-31, 18:30)' : '')); break; }
-        await clickId(tab, ctx, id, { real: !!flags.real });
-        await sleep(150);
-        const pt = await B(tgt, `__browse.prepType(${sid(id)}, ${!!flags.append})`);
-        if (pt && pt.moved) ctx.log(`note: clicking [${id}] moved the focus to ${pt.moved.id ? '[' + pt.moved.id + '] ' : 'another field: '}${pt.moved.desc}; typed there`);
-        if (text) await S(tab, 'Input.insertText', { text });
-        else if (!flags.append) await press(tab, 'Delete');
-        if (flags.enter) await act(tab, ctx, () => press(tab, 'Enter'));
-        else await settle(tab, { quietMax: 1500 });
-        await remember(tab, id);
-        if (pt && pt.moved && pt.moved.id) await remember(tab, pt.moved.id);
-        ctx.log(`typed into [${id}] → ${await descOf(tab, id)}` + (pt && pt.moved ? `; focused field → ${(await B(tgt, '__browse.activeDesc()').catch(() => null))?.desc || '?'}` : '') + '\n' + (await where(tab)));
+        const id = need(pos[0], 'type <id> <text>');
+        await typeInto(tab, ctx, id, pos.slice(1).join(' '), flags);
         break;
       }
       case 'key': {
@@ -1322,7 +1485,7 @@ async function runTab(tab, cmd, flags, pos, ctx, req) {
         const t0 = Date.now(), secs = () => ((Date.now() - t0) / 1000).toFixed(1) + ' s';
         if (flags.idle) {
           // network quiet (no XHR/fetch/document in flight, long-polls > 10 s ignored) and no DOM changes for 1.5 s
-          const M = lim(60000);
+          const M = lim(30000);
           while (Date.now() - t0 < M) {
             if (busyRequests(tab) || tab.loading) { await sleep(150); continue; }
             const quiet = await ev(tab, `new Promise(res => {
@@ -1332,13 +1495,13 @@ async function runTab(tab, cmd, flags, pos, ctx, req) {
             })`).catch(() => false);
             if (quiet && !busyRequests(tab)) { ctx.log('idle after ' + secs()); return; }
           }
-          ctx.log(`still busy after ${secs()} (${busyRequests(tab)} requests in flight or the page keeps changing); snap shows what is there, or wait for a text: browse wait "<text>"`);
+          ctx.warn(`still busy after ${secs()} (${busyRequests(tab)} requests in flight or the page keeps changing); snap shows what is there, or wait for a text: browse wait "<text>"`);
           return;
         }
         if (flags.gone) {
           const txt = String(flags.gone), M = lim(30000);
           while (Date.now() - t0 < M) {
-            try { if (!(await ev(tab, `(document.body?.innerText || '').includes(${JSON.stringify(txt)})`))) { ctx.log(`gone after ${secs()}: ${txt}`); return; } } catch {}
+            try { if (!(await B(tab, `__browse.hasText(${JSON.stringify(txt)})`))) { ctx.log(`gone after ${secs()}: ${txt}`); return; } } catch {}
             await sleep(300);
           }
           throw new Error(`still on the page after ${secs()}: ${txt}`);
@@ -1347,7 +1510,7 @@ async function runTab(tab, cmd, flags, pos, ctx, req) {
         if (/^\d+$/.test(a)) { await sleep(+a); ctx.log('waited ' + a + ' ms'); break; }
         const M = lim(15000);
         while (Date.now() - t0 < M) {
-          try { if (await ev(tab, `(document.body?.innerText || '').includes(${JSON.stringify(a)})`)) { ctx.log(`found after ${secs()}: ${a}`); return; } } catch {}
+          try { if (await B(tab, `__browse.hasText(${JSON.stringify(a)})`)) { ctx.log(`found after ${secs()}: ${a}`); return; } } catch {}
           await sleep(300);
         }
         throw new Error(`text not found within ${secs()}: ${a}`);
@@ -1457,7 +1620,7 @@ async function runTab(tab, cmd, flags, pos, ctx, req) {
       default: throw new Error('unknown command ' + cmd + ' (browse help)');
     }
     if (flags.diff && cmd !== 'snap') { ctx.log('--- snapshot diff after the action'); await snapCmd(tab, ctx, { diff: true, viewport: !!flags.viewport, main: !!flags.main, max }); }
-    if (pre && !ctx.out.some((l) => l.startsWith('opened a new tab'))) await autoDiff(tab, ctx, pre, cmd === 'click' || cmd === 'select' || cmd === 'type' ? String(pos[0]) : null);
+    if (pre && !ctx.out.some((l) => l.startsWith('opened a new tab'))) await autoDiff(tab, ctx, pre, /^(click|select|type|check|uncheck)$/.test(cmd) && /^\d+$/.test(String(pos[0])) && pos.length === 1 ? String(pos[0]) : null);
   } finally {
     if (tab.notes.length) ctx.out.unshift(...tab.notes.splice(0));
     await setBusy(tab, false);
@@ -1480,15 +1643,15 @@ async function handle(req) {
   if (req.ping) return { ok: true };
   if (req.stop) return { out: 'stopping', code: 0 };
   if (req.version !== VERSION) return { restart: true };
-  const ctx = { out: [] }; ctx.log = (...a) => ctx.out.push(a.join(' '));
+  const ctx = { out: [], err: [] }; ctx.log = (...a) => ctx.out.push(a.join(' ')); ctx.warn = (...a) => ctx.err.push(a.join(' '));
   let timer;
   try {
     const lim = cmdTimeout(req.argv[0]);
     await Promise.race([run(req, ctx), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`timeout after ${lim} ms`)), lim); })]);
-    return { out: ctx.out.join('\n'), code: 0 };
+    return { out: ctx.out.join('\n'), err: ctx.err.join('\n'), code: 0 };
   } catch (e) {
-    ctx.out.push('browse: ' + e.message);
-    return { out: ctx.out.join('\n'), code: 1 };
+    ctx.err.push('browse: ' + e.message);
+    return { out: ctx.out.join('\n'), err: ctx.err.join('\n'), code: 1 };
   } finally { clearTimeout(timer); }
 }
 

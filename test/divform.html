@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>browse div form</title>
+<style>
+.cb::before{content:"☐ "}.cb.on::before{content:"☑ "}
+.dd-list{display:none}.dd.open .dd-list{display:block}
+.bar{position:absolute;top:0;left:0;width:100%;height:4px;overflow:hidden}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+</style></head><body>
+<div class="bar">Loading results</div><span class="sr">Searching</span>
+<div>Full name <input data-k="name"></div>
+<div>Country<div class="dd" data-k="country"><div class="dd-btn">Choose a country</div><div class="dd-list">
+<div class="dd-opt">Germany</div><div class="dd-opt">Japan</div><div class="dd-opt">United Arab Emirates</div></div></div></div>
+<div class="cb" data-v="W1">W1 Legged locomotion</div>
+<div class="cb" data-v="W2">W2 Manipulation</div>
+<div class="cb" data-v="W3">W3 SLAM</div>
+<div>Qty <span id="minus">−</span> <input id="qty" value="1" size="2"> <span id="plus">+</span></div>
+<div id="trusted">Trusted only</div><div id="tout">trusted: no</div>
+<div id="submit">Register</div><pre id="result"></pre>
+<script>
+const val={};
+document.querySelectorAll('.dd').forEach(dd=>{dd.querySelector('.dd-btn').addEventListener('click',()=>dd.classList.toggle('open'));
+ dd.querySelectorAll('.dd-opt').forEach(o=>o.addEventListener('click',()=>{val[dd.dataset.k]=o.textContent;dd.querySelector('.dd-btn').textContent=o.textContent;dd.classList.remove('open')}))});
+document.querySelectorAll('.cb').forEach(c=>c.addEventListener('click',()=>c.classList.toggle('on')));
+plus.addEventListener('click',()=>qty.value=+qty.value+1); minus.addEventListener('click',()=>qty.value=+qty.value-1);
+trusted.addEventListener('click',(e)=>{ if (e.isTrusted) tout.textContent='trusted: yes'; });
+submit.addEventListener('click',()=>{const o={name:document.querySelector('[data-k=name]').value,country:val.country,qty:qty.value,
+ ws:[...document.querySelectorAll('.cb.on')].map(c=>c.dataset.v)}; result.textContent=JSON.stringify(o);});
+</script></body></html>

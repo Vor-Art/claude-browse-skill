@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Quick end-to-end check of browse (~65 s, 34 checks). Needs the debug Chrome and network (httpbin.org, google.com).
+# Quick end-to-end check of browse (~80 s, 40 checks). Needs the debug Chrome and network (httpbin.org, google.com).
 set -u
 D=$(cd "$(dirname "$0")" && pwd); T=--tab=selftest; fails=0; TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 T_LAST=$(date +%s%N)
@@ -74,6 +74,19 @@ ok "wait --gone"                "browse wait --gone=Searching $T | grep -q '^gon
 browse eval "slow($PORT, 2500); return 1" $T >/dev/null
 ok "wait --idle"                "browse wait --idle $T | grep -q '^idle after' && browse text $T | grep -q 'results loaded'"
 kill $SRV 2>/dev/null
+# --- div-only widgets, form commands, visible-text waits, output filters (divform.html)
+browse open "file://$D/divform.html" $T >/dev/null
+ok "div widgets in snap"        "browse snap $T | grep -q 'clickable \"W2 Manipulation\"'"
+ok "wait ignores hidden text"   "browse wait --gone='Loading results' --max=3000 $T | grep -q '^gone after 0' && browse wait --gone=Searching --max=3000 $T | grep -q '^gone after 0'"
+browse fill "Full name=Ann" "Country=United Arab Emirates" $T >/dev/null 2>&1
+browse check W2 "W3 SLAM" $T >/dev/null 2>&1; browse uncheck W3 $T >/dev/null 2>&1
+browse click --text=+ $T >/dev/null 2>&1; browse click --text=Register $T >/dev/null 2>&1
+ok "fill/pick/check/click --text" "browse eval 'return result.textContent' $T | grep -qF '{\"name\":\"Ann\",\"country\":\"United Arab Emirates\",\"qty\":\"2\",\"ws\":[\"W2\"]}'"
+browse click --text="Trusted only" $T > $TMP/tr.out 2> $TMP/tr.err
+ok "ignored click → real press" "grep -q 'real mouse press' $TMP/tr.err && browse text $T | grep -q 'trusted: yes'"
+ok "html + --grep, snap --lines" "browse html body --grep=data-k $T | grep -q 'data-k' && [ \$(browse snap --lines=1-2 $T | grep -c 'clickable') -le 2 ]"
+ok "notes"                      "browse notes booking.com | grep -q 'site notes'"
+browse open "file://$D/v2.html" $T >/dev/null
 # --- background tab keeps working (the window's active tab is browse's home tab)
 browse scroll bottom $T >/dev/null
 ok "lazy load in background tab" "browse text $T | grep -q 'lazy loaded'"

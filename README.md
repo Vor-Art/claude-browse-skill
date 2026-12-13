@@ -5,7 +5,7 @@ and prices. Claude reads pages as compact text instead of screenshots, so it is 
 elements by id: click, type, select, scroll, drag, upload.
 
 It is a small CLI with no dependencies (`browse.mjs`, `page.js`) driving Chrome over the DevTools protocol (CDP), plus a
-`SKILL.md` that tells Claude how and when to use it.
+short `SKILL.md` that tells Claude how and when to use it (details it reads only when needed are in `reference.md`).
 
 ```
 $ browse open https://www.booking.com
@@ -22,12 +22,20 @@ $ browse type 12 Dubai --enter
 - **Read pages**: `snap` gives a text snapshot with element ids. `--viewport` limits it to the screen, `--main` skips the
   site's header and footer, and `--diff` shows only what changed. `read` extracts an article's text, `text` dumps all of it.
 - **Act**: `click`, `type`, `key`, `select`, `scroll`, `drag`, `upload`, and cross-origin iframes (payment forms) too.
-  After click, type, key and select it prints what appeared on the page, such as menus, dropdown options and errors.
+  After an action it prints what appeared on the page, such as menus, dropdown options and errors.
+  Actions go to elements, not to screen coordinates, so they still hit the right field while the page scrolls.
+- **Fill forms in few calls**: `fill "Name=Ann" "Country=Japan" "Newsletter=no"` (by label or id), `pick <field> <option>`
+  for any dropdown or autocomplete, `check`/`uncheck` by visible text, `click --text=…`, several ids in one `click`.
+  Custom widgets built from plain `div`s with click handlers are listed as clickable too. When a site ignores page-level
+  click events, browse presses once more with the real mouse by itself.
 - **Search**: `search "query"` runs Google in your browser (or DuckDuckGo with `--engine=ddg`).
 - **Work in parallel**: every `--tab=<name>` is a background tab in Claude's own Chrome window, and different names run
   at the same time.
 - **Wait properly**: `wait --idle` waits until the network and the page are quiet (it ignores polling),
-  `wait --gone=<text>` until a spinner disappears, `wait <text>` until a text appears.
+  `wait --gone=<text>` until a spinner disappears, `wait <text>` until a text appears (only text a user can see counts).
+  Notes, timeouts and errors go to stderr, so they still show when the output is discarded.
+- **No shell plumbing**: `--grep=<regex>` and `--lines=a-b` on snap/read/text/html, `html <selector>`, `notes <domain>`,
+  so Claude needs no `grep`/`sed`/`curl` calls that would ask for permission.
 - **Collect data from many pages**:
   - `batch` fetches many pages of a site in parallel with your cookies and picks fields by CSS selector or regex.
   - `render` does the same for pages that build their content with JavaScript.
@@ -39,6 +47,52 @@ $ browse type 12 Dubai --enter
   `sites/<domain>.sh` keeps tested multi-step recipes. `open` points Claude to the notes automatically.
 
 Run `browse help` for the full list.
+
+## Compared with Claude in Chrome
+
+Both drive a real, logged-in Chrome. Claude in Chrome is Anthropic's browser extension; browse is a CLI that Claude
+Code runs through Bash. We ran the same tasks with both in Claude Code (`claude -p`, same model and prompt, same Chrome
+profile; `--chrome` for the extension), December 2026. Each configuration ran once, so single rows are noisy.
+
+| Task | browse (s / turns) | Claude in Chrome (s / turns) |
+|---|---|---|
+| Read a Wikipedia infobox | 9.5 / 5 | 19.8 / 7 |
+| TodoMVC: add, complete, filter | 21.3 / 7 | 31.4 / 10 |
+| 11 product pages of a demo shop | 11.3 / 5 | 17.9 / 6 |
+| Web search, then the official site | 20.2 / 5 | 18.3 / 8 |
+| Search a regional Amazon site | 31.2 / 7 | failed: site blocked by the extension |
+| Test form, standard inputs | 35.7 / 9 | 24.1 / 9 |
+| Test form with autocomplete and react-select | 82.4 / 8 | 41.4 / 10 |
+| Demo shop: log in, sort, cart, checkout | 29.3 / 10 | refused to type the demo password |
+| List page + 5 article pages | 33.8 / 7 | 36.5 / 9 |
+| Google Flights: search, sort, stop filter | 42.8 / 7 | 44.4 / 15 |
+| Hotel search: filters, sort | 20.6 / 7 | 22.8 / 7 |
+| Long form (13 fields), no scrolling | 56.2 / 8 | 51.9 / 22 |
+| Long form, page scrolled every 2 s | 35.0 / 7 | 49.2 / 24 |
+| Form built from plain divs, no scrolling | 79.0 / 9 | 49.1 / 15 |
+| Same form, page scrolled every 0.7 s | 40.5 / 10 | 162.8 / 64, 14 screenshots |
+| Google Flights, page scrolled every 0.7 s | 64.6 / 10 | 185.0 / 58, 13 screenshots |
+
+All answers that were given were correct, and every form ended with all 13 fields right. Cost per task was close
+(about $0.25–0.45 for both), because most tokens are the session's fixed context, read again on every turn: fewer turns
+is what saves money. Where the page moved, Claude in Chrome's clicks at screenshot coordinates missed, and it spent
+dozens of turns redoing them; browse was not affected.
+
+What is different:
+- **Elements, not pixels.** browse acts on elements by id or visible text, so a click lands on the right field even
+  while the page scrolls or the layout shifts. Claude in Chrome uses element references when the page has them, but
+  falls back to clicking screenshot coordinates on complex pages.
+- **Text first.** Pages are read as compact text snapshots, diffs and grep-able lines; screenshots only on demand.
+- **Whole forms and many pages per call.** `fill`, `pick`, `check`, several ids per `click`; `batch`, `render`,
+  `net`/`body` and `amazon` read dozens of pages or the site's own JSON in one command.
+- **Memory per site.** `sites/<domain>.md` and `.sh` keep selectors and working recipes for the next session.
+- **Out of your way.** Claude works in its own background window; your tabs and the focus stay yours.
+- **No built-in site restrictions.** The extension blocks some sites and refuses to type passwords; browse leaves such
+  decisions to the rules in `SKILL.md` and to you. That is also a risk: see Security below.
+
+Where Claude in Chrome is the better choice: in the Claude apps (browse needs Claude Code and a shell), on macOS and
+Windows (browse is tested on Linux/X11), when you want the extension's per-site permission prompts, and when an open
+DevTools port is not acceptable.
 
 ## Requirements
 
@@ -107,7 +161,7 @@ sends a real mouse press for the rare site that needs it, and the focus is given
 ~/.claude/skills/browse/test/run.sh
 ```
 
-About 65 s and 34 end-to-end checks against the running debug Chrome. They need the network (httpbin.org, google.com)
+About 80 s and 40 end-to-end checks against the running debug Chrome. They need the network (httpbin.org, google.com)
 and leave no tabs behind.
 
 ## License

@@ -1,5 +1,5 @@
 (() => {
-if (window.__browse && window.__browse.v === 5) return;
+if (window.__browse && window.__browse.v === 6) return;
 const ROLES = new Set(['button','link','checkbox','radio','tab','menuitem','menuitemcheckbox','menuitemradio',
   'option','combobox','switch','textbox','searchbox','slider','spinbutton','treeitem']);
 const INTER_SEL = 'a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[onclick],[role=checkbox],[role=option],[role=tab],[role=menuitem]';
@@ -8,7 +8,7 @@ const clip = (s, n = 80) => { s = (s || '').replace(/\s+/g, ' ').trim(); return 
 // their children decide for themselves
 const vis = (el) => !el.checkVisibility || el.checkVisibility({ visibilityProperty: true }) || getComputedStyle(el).display === 'contents';
 const hasBox = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-const B = window.__browse = { v: 5, next: 1, busy: 1, idleAt: 0, userEd: new WeakSet() };
+const B = window.__browse = { v: 6, next: 1, busy: 1, idleAt: 0, userEd: new WeakSet() };
 // edits by the user: trusted input/change events while browse is idle (browse marks itself busy during its commands;
 // changes made by page scripts fire no such events)
 const onUserEdit = (e) => {
@@ -33,7 +33,25 @@ function isInter(el, st) {
   if (el.getAttribute('draggable') === 'true') return true;
   if (st.cursor === 'pointer') {
     const p = el.parentElement;
-    return !p || getComputedStyle(p).cursor !== 'pointer';
+    if (!p || getComputedStyle(p).cursor !== 'pointer') return true;
+  }
+  if (t === 'BODY' || t === 'HTML') return false;
+  if (!((el.hasAttribute('tabindex') && el.tabIndex >= 0) || handlerOf(el))) return false;
+  // a click handler or tabindex on a small leaf (not a container that delegates events for its children)
+  if (el.querySelector(INTER_SEL)) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width * r.height > innerWidth * innerHeight / 4) return false;
+  return (el.innerText || '').trim().length <= 120;
+}
+// click handlers: addEventListener calls recorded by browse's document-start script, onclick properties,
+// React (__reactProps$…) and Vue 3 (_vei) handler props
+function handlerOf(el) {
+  const L = window[Symbol.for('browse.listeners')];
+  if (L && L.has(el)) return true;
+  if (typeof el.onclick === 'function' || typeof el.onmousedown === 'function') return true;
+  for (const k of Object.keys(el)) {
+    if (k.startsWith('__reactProps$')) { const p = el[k]; if (p && (p.onClick || p.onMouseDown || p.onPointerDown || p.onMouseUp)) return true; }
+    else if (k === '_vei') { const v = el[k]; if (v && (v.onClick || v.onMousedown || v.onPointerdown)) return true; }
   }
   return false;
 }
@@ -372,6 +390,143 @@ B.read = function () {
   if (text.length < 300) text = (document.body.innerText || '').trim();
   return { title: document.title, url: location.href, text };
 };
+
+// ---- text, state and form helpers (wait/click --text/check/pick/fill/html) ----
+// is the text shown to a user? innerText also holds text in 1-px "visually hidden" helpers and collapsed progress bars
+function shown(el) {
+  if (!el || !vis(el)) return false;
+  if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+  const r = el.getBoundingClientRect(), fs = parseFloat(getComputedStyle(el).fontSize) || 12;
+  return r.width >= 2 && r.height >= Math.min(8, fs * 0.6);
+}
+const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+B.hasText = function (txt) {
+  const w = norm(txt);
+  if (!norm(document.body ? document.body.innerText : '').includes(w)) return false;
+  const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let any = false;
+  for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+    if (!norm(n.data).includes(w)) continue;
+    any = true;
+    if (shown(n.parentElement)) return true;
+  }
+  return !any;   // the text is split over several nodes: trust innerText
+};
+const INTER_OR_LABEL = INTER_SEL + ',label,[role=switch],[role=radio],[role=combobox],[role=menuitemcheckbox],[role=menuitemradio],summary';
+// elements showing `text`: exact > starts with > contains (case and spacing ignored), then visible on screen, then page order.
+// Climbs to an interactive ancestor (label, button, option…) whose text is not much longer.
+function textMatches(text, skip) {
+  const w = norm(text); if (!w) return [];
+  const out = [], seen = new Set();
+  const add = (el, own, node) => {
+    if (!el || seen.has(el)) return;
+    let e = el;
+    const a = el.closest(INTER_OR_LABEL);
+    if (a && norm(a.innerText || a.getAttribute('aria-label')).length <= Math.max(w.length * 2, w.length + 30)) e = a;
+    if (seen.has(e)) return; seen.add(el); seen.add(e);
+    if (!shown(e) && !shown(el)) return;
+    if (skip && skip.has(e.dataset.bref)) return;
+    const tx = own != null ? own : norm(e.innerText || e.getAttribute('aria-label') || e.value);
+    const rank = tx === w ? 0 : tx.startsWith(w) ? 1 : tx.includes(w) ? 2 : 3;
+    const r = e.getBoundingClientRect();
+    out.push({ el: e, node: node || e, rank, onScreen: r.bottom > 0 && r.top < innerHeight ? 0 : 1, len: tx.length });
+  };
+  const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+    if (!norm(n.data).includes(w)) continue;
+    const p = n.parentElement; if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|OPTION|TITLE)$/.test(p.tagName)) continue;
+    add(p, null, n);
+  }
+  for (const e of document.querySelectorAll('[aria-label],input[type=button],input[type=submit]')) {
+    const v = norm(e.getAttribute('aria-label') || e.value); if (v.includes(w)) add(e, v);
+  }
+  out.sort((a, b) => a.rank - b.rank || a.onScreen - b.onScreen || a.len - b.len);
+  return out;
+}
+B.findText = function (text, o) {
+  o = o || {};
+  const m = textMatches(text, o.skip ? new Set(o.skip) : null);
+  if (o.options) {   // list entries: prefer options/list items over other text
+    const opt = (x) => x.el.closest('[role=option],[role=menuitem],[role=listbox] *,[role=menu] *,li,[class*=option],[class*=item]') ? 0 : 1;
+    m.sort((a, b) => a.rank - b.rank || opt(a) - opt(b) || a.onScreen - b.onScreen || a.len - b.len);
+  }
+  if (!m.length) return null;
+  const best = m[0], same = m.filter((x) => x.rank === best.rank).length;
+  return { id: ref(best.el), desc: desc(best.el), rank: best.rank, same };
+};
+B.matchIds = function (text) { return textMatches(text).map((x) => ref(x.el)); };
+// a form field by its label: labelled controls first, then the first control after a text that matches
+B.findField = function (label) {
+  const w = norm(label), cands = [];
+  for (const e of document.querySelectorAll('input:not([type=hidden]),select,textarea,[role=combobox],[role=textbox],[role=listbox],[contenteditable=true],[contenteditable=""]')) {
+    if (!shown(e) && !(e.labels && e.labels[0] && shown(e.labels[0]))) continue;
+    const l = norm(lbl(e) + ' ' + (e.getAttribute('placeholder') || '') + ' ' + (e.getAttribute('name') || ''));
+    const rank = norm(lbl(e)) === w ? 0 : l.startsWith(w) ? 1 : l.includes(w) ? 2 : 3;
+    if (rank < 3) cands.push({ e, rank });
+  }
+  cands.sort((a, b) => a.rank - b.rank);
+  if (cands.length) return { id: ref(cands[0].e), desc: desc(cands[0].e) };
+  const m = textMatches(label);
+  for (const x of m) {
+    // the text itself, or the first interactive element after the text inside its container (up to 3 levels up)
+    if (isInter(x.el, getComputedStyle(x.el)) && x.el.tagName !== 'LABEL') return { id: ref(x.el), desc: desc(x.el) };
+    const after = (e) => (x.node.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_FOLLOWING) && !e.contains(x.node);
+    let box = x.node.parentElement;
+    for (let k = 0; k < 4 && box && box !== document.body; k++, box = box.parentElement) {
+      const f = [...box.querySelectorAll('*')].find((e) => after(e) && shown(e) && isInter(e, getComputedStyle(e)));
+      if (f) return { id: ref(f), desc: desc(f) };
+    }
+  }
+  return null;
+};
+// checked state: native, ARIA, or a class name the widget toggles; null = not visible to browse
+B.state = function (id) {
+  let el = B.get(id);
+  if (el.tagName === 'LABEL' && el.control) el = el.control;
+  if (el.tagName === 'INPUT' && /^(checkbox|radio)$/.test(el.type)) return el.checked;
+  const inner = el.querySelector && el.querySelector('input[type=checkbox],input[type=radio]');
+  if (inner) return inner.checked;
+  for (const a of ['aria-checked', 'aria-selected', 'aria-pressed']) { const v = el.getAttribute(a); if (v != null) return v === 'true'; }
+  const c = ' ' + (el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className) + ' ';
+  if (/[\s_-](on|checked|selected|active|is-checked|is-selected|is-active)\s/i.test(c)) return true;
+  return null;
+};
+// what kind of control: 'select' native select, 'text' typable field, 'toggle' native checkbox/radio, 'native' other input or link, null other
+B.kind = function (id) {
+  let el = B.get(id);
+  if (el.tagName === 'LABEL' && el.control) el = el.control;
+  if (el.tagName === 'SELECT') return 'select';
+  if (el.tagName === 'INPUT' && /^(checkbox|radio)$/.test(el.type)) return 'toggle';
+  if (editable(el)) return 'text';
+  if (el.tagName === 'INPUT' || (el.tagName === 'A' && el.hasAttribute('href'))) return 'native';
+  return null;
+};
+// compact HTML of an element: no scripts/styles/svg, few attributes
+B.html = function (sel) {
+  const root = sel ? document.querySelector(sel) : document.body;
+  if (!root) throw new Error('no element matches ' + sel);
+  const keep = /^(id|class|name|type|role|href|value|placeholder|for|title|alt|aria-[a-z]+|data-[a-z0-9-]+|tabindex|checked|selected|disabled)$/;
+  const c = root.cloneNode(true);
+  for (const e of c.querySelectorAll('script,style,noscript,template,svg,link,meta')) e.remove();
+  for (const e of [c, ...c.querySelectorAll('*')]) for (const a of [...e.attributes]) {
+    if (!keep.test(a.name)) e.removeAttribute(a.name);
+    else if (a.value.length > 120) e.setAttribute(a.name, a.value.slice(0, 117) + '…');
+  }
+  return c.outerHTML.replace(/\s+/g, ' ').replace(/> </g, '>\n<');
+};
+
+// DOM mutations between watch() and unwatch(): did a click change anything at all?
+// form values too: scripts often change only .value/.checked properties, which are not DOM mutations
+// (focus is not compared: browse's own page-level click focuses the element)
+const formSig = () => [...document.querySelectorAll('input,select,textarea')].map((e) => e.value + (e.checked ? '1' : '0')).join('\u0001');
+B.watch = function () {
+  if (B.mo) B.mo.disconnect();
+  B.mutN = 0; B.sig0 = formSig();
+  B.mo = new MutationObserver((ms) => { for (const m of ms) if (m.attributeName !== 'data-bref') B.mutN++; });
+  B.mo.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+  return 1;
+};
+B.unwatch = function () { if (B.mo) { B.mo.disconnect(); B.mo = null; } return (B.mutN || 0) + (formSig() !== B.sig0 ? 1 : 0); };
 
 B.links = function (pat) {
   const re = pat ? new RegExp(pat, 'i') : null, out = [], seen = new Set();
