@@ -1,0 +1,18 @@
+<!doctype html><meta charset=utf-8><title>browse fixture 2</title>
+<h1>Fixture 2</h1>
+<form style="display:contents"><input placeholder="Contents email"></form>
+<p><input id=auto placeholder="Autofilled"> <button type=button onclick="auto.value='set by page'">autofill</button></p>
+<p><input id=k placeholder="Keyed"> <input id=u placeholder="UserField"></p>
+<p><input id=from placeholder="From city" value="Moscow"></p>
+<div id=pop hidden><input id=fromq placeholder="From search" value="Moscow"></div>
+<p><button onclick="document.body.insertAdjacentHTML('beforeend','<div><button>Menu item A</button> <button>Menu item B</button></div>')">menu</button>
+<button>noop</button></p>
+<p id=res>idle</p>
+<div style="height:2500px"></div>
+<div id=lazy>lazy-wait</div>
+<script>
+from.addEventListener('click', () => { from.hidden = true; pop.hidden = false; fromq.focus(); });
+new IntersectionObserver((e) => { if (e[0].isIntersecting) lazy.textContent = 'lazy loaded'; }).observe(lazy);
+// slow search: res shows "Searching…" until a request to the test server (?ms=…) answers
+window.slow = (port, ms) => { res.textContent = 'Searching…'; fetch('http://127.0.0.1:' + port + '/?ms=' + ms).then(r => r.text()).then(() => { res.textContent = 'results loaded'; }); };
+</script>

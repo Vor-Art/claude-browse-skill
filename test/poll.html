@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>polling page</title><p id=s>loading</p>
+<script>
+// asks the server every 400 ms forever (like level.travel); the content is ready after 1 s
+setInterval(() => fetch('/?ms=150'), 400);
+setTimeout(() => { s.textContent = 'poll page ready'; }, 1000);
+</script>

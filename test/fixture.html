@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><title>browse fixture</title>
+<h1>Fixture</h1>
+<form><label>Name <input name=name></label>
+<label><input type=checkbox name=agree> Agree</label>
+<select name=size><option>One</option><option>Two</option></select>
+<button type=button onclick="out.textContent='done '+document.querySelector('[name=name]').value">Go</button></form>
+<p id=out>idle</p>
+<a href="page2.html" target=_blank>blanklink</a>
+<button onclick="window.open('page2.html?popup')">popup</button>
+<button onclick="fetch('https://httpbin.org/get?probe=browse').then(r=>r.json()).then(()=>out.textContent='fetched')">fetchbtn</button>
+<a href="data:text/plain,hello%20from%20browse%20selftest" download="browse-selftest.txt">dl</a>
+<iframe src="https://httpbin.org/forms/post" width=700 height=260></iframe>
+<div style="position:relative;width:300px;height:12px;background:#ddd;margin:20px">
+ <div id=thumb role=slider aria-label="Price" aria-valuenow=0 tabindex=0 style="position:absolute;left:0;top:-4px;width:20px;height:20px;background:#36c;border-radius:50%"></div></div>
+<div id=card draggable=true style="width:80px;padding:4px;background:#fc6">card</div>
+<div id=zone style="width:200px;height:40px;border:1px dashed #999" ondragover="event.preventDefault()" ondrop="event.preventDefault();zone.textContent='dropped '+event.dataTransfer.getData('text')">drop zone</div>
+<script>
+thumb.addEventListener('pointerdown', e => { const x0 = e.clientX, l0 = thumb.offsetLeft;
+  const mv = ev => { const l = Math.max(0, Math.min(280, l0 + ev.clientX - x0)); thumb.style.left = l + 'px'; thumb.setAttribute('aria-valuenow', Math.round(l / 280 * 100)); };
+  const up = () => { document.removeEventListener('pointermove', mv); document.removeEventListener('pointerup', up); };
+  document.addEventListener('pointermove', mv); document.addEventListener('pointerup', up); });
+card.addEventListener('dragstart', e => e.dataTransfer.setData('text', 'card-1'));
+</script>
