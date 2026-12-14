@@ -277,7 +277,8 @@ function onEvent(m) {
   if (!owner || owner.tab) return;            // frame sessions: nothing to track
   const tab = owner;
   switch (method) {
-    case 'Page.frameStartedLoading': if (params.frameId === tab.mainFrame) tab.loading = true; break;
+    case 'Page.frameStartedLoading': if (params.frameId === tab.mainFrame) { tab.loading = true; tab.dcl = false; tab.navs = (tab.navs || 0) + 1; } break;
+    case 'Page.domContentEventFired': tab.dcl = true; break;
     case 'Page.frameStoppedLoading': if (params.frameId === tab.mainFrame) tab.loading = false; break;
     // a new document: requests of the old one are dead (not all of them report loadingFailed)
     case 'Page.frameNavigated': if (!params.frame.parentId) tab.inflight.clear(); break;
@@ -335,13 +336,14 @@ function locateDownload(name) {
 
 // requests that still count as "the page is loading": not long-polls (> 10 s) and not polling, i.e. the same
 // URL path requested 3+ times in the last 20 s (sites that ask the server every few seconds never go idle)
-function busyRequests(tab) {
+// XHR/fetch/document requests in flight; maxAge: ignore requests older than that (long-polls, hung beacons)
+function busyRequests(tab, maxAge = 10000) {
   const now = Date.now(), seen = new Map();
   for (const h of tab.reqHist) if (now - h.t < 20000) seen.set(h.key, (seen.get(h.key) || 0) + 1);
   let n = 0;
   for (const [k, r] of tab.inflight) {
     if (now - r.t > 10000) { tab.inflight.delete(k); continue; }
-    if ((seen.get(r.key) || 0) >= 3) continue;
+    if (now - r.t > maxAge || (seen.get(r.key) || 0) >= 3) continue;
     n++;
   }
   return n;
@@ -564,23 +566,24 @@ async function isolatedWorld(fr) {
   fr.contextId = r.executionContextId;
 }
 
-async function settle(tab, { max = 15000, quiet = 600, quietMax = 2500 } = {}) {
+// Waits until the page is usable, not until it is fully loaded: the DOM is parsed (images, fonts and
+// iframes may still load), no XHR/fetch younger than 3 s is in flight (capped at 3 s: some sites keep
+// requests open forever), then the DOM is quiet. `wait --idle` waits for real network idle.
+async function settle(tab, { max = 15000, quiet = 600, quietMax = 2500, net = 3000 } = {}) {
   const t0 = Date.now();
   await sleep(300);
-  while (tab.loading && Date.now() - t0 < max) await sleep(100);
+  while (tab.loading && !tab.dcl && Date.now() - t0 < max) await sleep(100);
   while (Date.now() - t0 < max) {
     try { if ((await ev(tab, 'document.readyState')) !== 'loading') break; } catch {}
     await sleep(150);
   }
-  // network idle: no XHR/fetch/document in flight (ignore long-polls older than 10 s), capped
   const n0 = Date.now();
   let pending = 0;
-  while (Date.now() - n0 < 6000) {
-    const now = Date.now();
-    if (!busyRequests(tab)) break;
+  while (Date.now() - n0 < net) {
+    if (!busyRequests(tab, net)) break;
     await sleep(100);
   }
-  if (Date.now() - n0 >= 6000) pending = busyRequests(tab);
+  if (Date.now() - n0 >= net) pending = busyRequests(tab, net);
   try {
     await ev(tab, `new Promise(res => {
       let t; const done = () => { mo.disconnect(); res(1); };
@@ -820,14 +823,15 @@ async function clickSmart(tab, ctx, id, opts = {}) {
   const sidv = JSON.stringify(String(id));
   const retry = !opts.real && opts.button !== 'right' && opts.count !== 2 && !opts.noRetry;
   const tgt = resolve(tab, id);
-  let u0 = null;
+  let u0 = null; const nav0 = tab.navs;
   if (retry) { try { await B(tgt, '__browse.watch()'); u0 = await ev(tab, 'location.href'); } catch {} }
   let p;
   await act(tab, ctx, async () => { p = await clickId(tab, ctx, id, opts); });
   if (!u0 || ctx.out.some((l) => l.startsWith('opened a new tab'))) return p;
   let n, u1, kind;
   try { n = await B(tgt, '__browse.unwatch()'); u1 = await ev(tab, 'location.href'); kind = await B(tgt, `__browse.kind(${sidv})`); } catch { return p; }
-  if (n || u1 !== u0 || kind || tab.loading) return p;
+  // a click that started a navigation counts as a reaction; a page still loading images from `open` does not
+  if (n || u1 !== u0 || kind || tab.navs !== nav0) return p;
   ctx.warn(`note: [${id}] did not react to page-level click events; clicked it again with a real mouse press (as --real)`);
   await act(tab, ctx, async () => { p = await clickId(tab, ctx, id, { ...opts, real: true }); });
   return p;
@@ -949,12 +953,12 @@ async function setWindowState(tab, state) {
   try { const w = await winOf(tab.targetId); await cdp.send('Browser.setWindowBounds', { windowId: w, bounds: { windowState: state } }); } catch {}
 }
 const SITES_DIR = path.join(path.dirname(SELF), 'sites');
-async function siteNotes(tab, ctx) {
-  let host; try { host = new URL(await ev(tab, 'location.href')).hostname.replace(/^www\./, ''); } catch { return; }
+async function siteNotes(tab, ctx, info) {
+  let host; try { host = new URL(info ? info.u : await ev(tab, 'location.href')).hostname.replace(/^www\./, ''); } catch { return; }
   tab.noted = tab.noted || new Set();
   const parts = host.split('.'), files = [];
   for (let i = 0; i < parts.length - 1; i++) { const f = path.join(SITES_DIR, parts.slice(i).join('.') + '.md'); if (fs.existsSync(f)) { files.push(f); break; } }
-  try { if (await ev(tab, '!!(window.Shopify || document.querySelector("meta[name=shopify-checkout-api-token], link[href*=\'cdn.shopify.com\']"))')) files.push(path.join(SITES_DIR, '_shopify.md')); } catch {}
+  try { if (info ? info.shop : await ev(tab, '!!(window.Shopify || document.querySelector("meta[name=shopify-checkout-api-token], link[href*=\'cdn.shopify.com\']"))')) files.push(path.join(SITES_DIR, '_shopify.md')); } catch {}
   for (const f of files) if (fs.existsSync(f) && !tab.noted.has(f)) { tab.noted.add(f); ctx.log(notesText(f)); }
 }
 // site notes inline (short files whole), plus the functions of a sites/<domain>.sh recipe file
@@ -1291,8 +1295,11 @@ async function runTab(tab, cmd, flags, pos, ctx, req) {
         let err;
         await act(tab, ctx, async () => { const r = await S(tab, 'Page.navigate', { url }); err = r.errorText; tab.loading = !err; }, { max: 20000 });
         if (err && !(/ERR_ABORTED/.test(err) && ctx.out.some((l) => l.startsWith('downloaded')))) throw new Error('navigation failed: ' + err);
-        ctx.log(await where(tab));
-        await siteNotes(tab, ctx);
+        // one round trip for title, url and the Shopify check: on a busy page each evaluate waits ~0.5-1 s
+        let info = null;
+        try { info = await ev(tab, `({t: document.title, u: location.href, shop: !!(window.Shopify || document.querySelector("meta[name=shopify-checkout-api-token], link[href*='cdn.shopify.com']"))})`); } catch {}
+        ctx.log(info ? `→ ${info.t || '(no title)'} | ${short(info.u)}` : '→ (page busy)');
+        await siteNotes(tab, ctx, info);
         break;
       }
       case 'search': {
