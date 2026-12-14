@@ -507,7 +507,7 @@ async function spawnTab() {
   return (await spawnFrom(targetId, sid)) || (await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true })).targetId;
 }
 let spawnLock = Promise.resolve();
-async function getTab(name, { create = false } = {}) {
+async function getTab(name, { create = false, bare = false } = {}) {
   let tab = tabs.get(name);
   if (tab && !tab.dead && await targetAlive(tab.targetId)) return tab;
   tabs.delete(name);
@@ -516,6 +516,7 @@ async function getTab(name, { create = false } = {}) {
   if (rec && rec.targetId && await targetAlive(rec.targetId)) {
     await attach(tab, rec.targetId); tab.own = rec.own || [rec.targetId]; tab.prev = rec.prev || null;
   } else {
+    if (bare) { tabs.set(name, tab); return tab; }     // `use` attaches it to an existing tab: no blank tab needed
     if (!create) throw new Error(`no tab "${name}" yet; run: browse open <url>${name !== 'main' ? ' --tab=' + name : ''}`);
     const prev = spawnLock; let release; spawnLock = new Promise((r) => { release = r; });
     await prev;
@@ -1258,7 +1259,11 @@ async function run(req, ctx) {
       for (const nm of names) {
         const r = st.tabs[nm]; if (!r) continue;
         for (const id of new Set(r.own || [])) { try { await cdp.send('Target.closeTarget', { targetId: id }); n++; } catch {} }
-        const t = tabs.get(nm); if (t) { bySession.delete(t.sessionId); tabs.delete(nm); }
+        const t = tabs.get(nm);
+        if (t) {   // a tab taken with `use` is not ours: close only detaches from it
+          if (t.sessionId) { bySession.delete(t.sessionId); await cdp.send('Target.detachFromTarget', { sessionId: t.sessionId }).catch(() => {}); }
+          tabs.delete(nm);
+        }
         delete st.tabs[nm];
       }
       if (flags.all && st.homeId) { await cdp.send('Target.closeTarget', { targetId: st.homeId }).catch(() => {}); delete st.homeId; delete st.windowId; home.targetId = home.sessionId = null; }
@@ -1269,7 +1274,7 @@ async function run(req, ctx) {
   }
 
   if (cmd === 'render') { let bt = null; try { bt = await getTab(name); } catch {} return renderCmd(ctx, flags, pos, req, bt); }
-  const tab = await getTab(name, { create: cmd === 'open' || cmd === 'search' || cmd === 'amazon' });
+  const tab = await getTab(name, { create: cmd === 'open' || cmd === 'search' || cmd === 'amazon', bare: cmd === 'use' });
   const job = tab.queue.then(() => runTab(tab, cmd, flags, pos, ctx, req));
   tab.queue = job.catch(() => {});
   return job;
@@ -1615,7 +1620,7 @@ async function runTab(tab, cmd, flags, pos, ctx, req) {
         const id = need(pos[0], 'use <targetId>');
         const { targetInfos } = await cdp.send('Target.getTargets');
         const t = targetInfos.find((x) => x.type === 'page' && x.targetId.startsWith(id));
-        if (!t) throw new Error('no such tab (see browse tabs --all)');
+        if (!t) { if (!tab.targetId) tabs.delete(tab.name); throw new Error('no such tab (see browse tabs --all)'); }
         tab.prev = tab.targetId; await attach(tab, t.targetId); persist();   // not added to "own": close will not close it
         ctx.log(`tab ${tab.name} now uses ${t.targetId}: ${t.title} | ${short(t.url)}`); break;
       }
